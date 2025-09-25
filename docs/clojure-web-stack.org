@@ -1,0 +1,310 @@
+#+TITLE: Clojure Web Stack - 从第一性原理出发的可演示手册
+#+AUTHOR: Li Zhaoyu
+#+PROPERTY: header-args :mkdirp yes
+#+PROPERTY: header-args:clojure :prologue "" :epilogue ""
+
+本手册以 README.md 为蓝本, 用 Emacs Org-mode 的" 文学化编程" (Literate Programming)方式组织材料: 每一节既有讲解, 也有可直接 tangle 的代码. 按章节逐步 tangle 并运行, 带团队循序渐进地理解 Clojure Web 技术栈.
+
+提示:
+- 安装 Clojure CLI(clj), Java 17+, Emacs(含 org-babel 与 CIDER).
+- 在本文件中使用 =C-c C-v t= 进行 Tangling, 代码会写入 =deps.edn= 与 =src/= 目录.
+- 运行示例: =clj -M -m first_principles.app01_minimal= (或其它章节命名空间).
+
+* 0. 环境准备与运行方式
+
+- 运行 Clojure Main: =clj -M -m <namespace>= 会调用该命名空间中的 =-main= 函数.
+- 文件路径与命名空间: 命名空间 =first_principles.app01_minimal= 对应文件路径 =src/first_principles/app01_minimal.clj=.
+- Jetty 以" 嵌入式模式" 作为依赖被引入, 与应用同打包, 部署简洁.
+
+为所有示例统一声明依赖:
+
+#+BEGIN_SRC clojure :tangle deps.edn :results output
+{:paths ["src" "classes"]
+ :deps  {org.clojure/clojure      {:mvn/version "1.12.2"}
+         ring/ring-jetty-adapter {:mvn/version "1.15.3"}}}
+#+END_SRC
+
+* 1. 哲学导入: 组合优于框架
+
+- Clojure 倾向以"库 + 组合" 而非"厚重框架" 构建 Web.
+- 好处: 透明, 可替换, 可理解; 代价: 需要承担架构与整合决策.
+- 我们把 Web 应用看作"多态分发器": 接收 Request, 分派到逻辑, 返回 Response.
+
+* 2. 宏观视角: 栈的分层与数据流
+
+- 网络边界 → 公共 Web 服务器(Nginx, TLS 终止, 静态资源) → 应用服务器(Jetty) → Ring 适配器(Servlet ↔ Clojure map) → Ring 规范(请求/响应 map) → 业务与库(中间件与处理器).
+- 两个基石:
+  - Ring: Clojure 的 HTTP 抽象与约定(请求/响应数据结构).
+  - Jetty: 嵌入式首选应用服务器.
+
+
+- TODO: 使用plantuml画出请求从"网络边界" 进入, 到" 业务处理" 返回的示意图.
+
+* 3. 最小可运行应用(App01)
+
+目标: 验证工具链与最小闭环(接收请求 → 返回响应).
+
+代码: 最小 Echo 服务器.
+
+#+BEGIN_SRC clojure :tangle src/first_principles/app01_minimal.clj :noweb no :comments link :results output
+  (ns first_principles.app01_minimal
+    (:require [ring.adapter.jetty :as adapter])
+    (:gen-class))
+
+  (defn start-server []
+    (adapter/run-jetty
+     (fn [request]
+       {:status 200
+        :headers {"Content-Type" "text/plain;charset=UTF-8"}
+        :body (str "echo request: " request)})
+     {:port 3721
+      :join? false}))
+
+  (defn -main
+    [& _args]
+    (start-server))
+
+  (comment
+
+    (def server (start-server))
+    (.stop server)
+
+    )
+#+END_SRC
+
+#+RESULTS:
+
+运行:
+- 启动: =clj -M -m first_principles.app01_minimal=
+- 访问: =http://localhost:3721/=
+
+要点:
+- Ring 处理器是" 函数: Request map → Response map" .
+- run-jetty 第一个参数是处理器, 第二个是服务器配置 map(如 =:port=, =:join?=).
+
+* 4. 语义化响应与工具函数(App02)
+
+动机: 手写每个响应 map 冗长而重复 → 用辅助函数抽象响应语义.
+
+示例: 基于 URI 的简单分发(case), 并用工具函数表达意图.
+
+#+BEGIN_SRC clojure :tangle src/first_principles/app02_helpers.clj :noweb no :comments link :results output
+  (ns first_principles.app02_helpers
+    (:require [ring.adapter.jetty :as adapter])
+    (:gen-class))
+
+  ;; 响应辅助函数
+  (defn response [body] {:status 200 :headers {} :body body})
+  (defn not-found [body] {:status 404 :headers {} :body body})
+  (defn see-other [uri] {:status 303 :headers {"Location" uri} :body ""})
+  (defn content-type [resp type] (assoc-in resp [:headers "Content-Type"] type))
+
+  ;; 处理器: 基于 URI 的最小" 路由"
+  (defn generic-handler [request]
+    (case (:uri request)
+      "/"             (see-other "/echo")
+      "/echo"         (-> (response (str "echo request: " request))
+                          (content-type "text/plain;charset=UTF-8"))
+      "/health-check" (-> (response "Pong")
+                          (content-type "text/plain;charset=UTF-8"))
+      (not-found "Not Found.")))
+
+  (defn start-server []
+    (adapter/run-jetty
+     generic-handler
+     {:port 3721
+      :join? false}))
+
+  (defn -main [& _]
+    (start-server))
+
+  (comment
+
+    (def server (start-server))
+    (.stop server)
+
+    )
+#+END_SRC
+
+要点:
+- 用小函数表达响应意图(303 重定向, 404, Content-Type 装饰等).
+- =->= 线程宏用于"先构造, 再装饰".
+
+#+begin_src shell :results pp :exports both
+curl -XGET  "http://localhost:3721/foo/bar/baz?search=wassup%20world"
+#+end_src
+
+#+RESULTS:
+: Not Found.
+
+#+begin_src shell :results pp :exports both
+curl -XGET  "http://localhost:3721/echo"
+#+end_src
+
+#+RESULTS:
+: echo request: {:ssl-client-cert nil, :protocol "HTTP/1.1", :remote-addr "[0:0:0:0:0:0:0:1]", :headers {"host" "localhost:3721", "user-agent" "curl/8.7.1", "accept" "*/*"}, :server-port 3721, :content-length nil, :content-type nil, :character-encoding nil, :uri "/echo", :server-name "localhost", :query-string nil, :body #object[org.eclipse.jetty.ee9.nested.HttpInput 0x519c5d72 "oeje9n.HttpInput@1369202034 cs=oeje9n.HttpChannelState@5f5bb931{s=HANDLING rs=BLOCKING os=OPEN is=IDLE awp=false se=false i=true al=0} cp=org.eclipse.jetty.ee9.nested.BlockingContentProducer@5b643602 eof=false"], :scheme :http, :request-method :get}
+
+#+begin_src shell :results pp :exports both
+curl -XGET  "http://localhost:3721/health-check"
+#+end_src
+
+#+RESULTS:
+: Pong
+
+#+begin_src shell :results pp :exports both
+curl -XGET  "http://localhost:3721/"
+#+end_src
+
+#+RESULTS:
+
+#+begin_src shell :results pp :exports both
+curl -L -XGET  "http://localhost:3721/"
+#+end_src
+
+#+RESULTS:
+: echo request: {:ssl-client-cert nil, :protocol "HTTP/1.1", :remote-addr "[0:0:0:0:0:0:0:1]", :headers {"host" "localhost:3721", "user-agent" "curl/8.7.1", "accept" "*/*"}, :server-port 3721, :content-length nil, :content-type nil, :character-encoding nil, :uri "/echo", :server-name "localhost", :query-string nil, :body #object[org.eclipse.jetty.ee9.nested.HttpInput 0x6cc5c320 "oeje9n.HttpInput@1824899872 cs=oeje9n.HttpChannelState@68fa4a60{s=HANDLING rs=BLOCKING os=OPEN is=IDLE awp=false se=false i=true al=0} cp=org.eclipse.jetty.ee9.nested.BlockingContentProducer@2df8c91b eof=false"], :scheme :http, :request-method :get}
+
+
+* 5. 中间件机制与组合(App03)
+
+动机: 横切关注点(日志, 参数解析, 会话, 错误处理, 认证等)无法优雅地塞入单个处理器 → 需要" 包装处理器→返回新处理器" 的高阶函数: Middleware.
+
+示例:
+- 空操作中间件: 传递请求给内层处理器.
+- 日志中间件: 记录方法与路径, 示范" 请求进入, 响应返回" 的两相处理.
+
+#+BEGIN_SRC clojure :tangle src/first_principles/app03_middleware.clj :noweb no :comments link :results output
+(ns first_principles.app03_middleware
+  (:require [ring.adapter.jetty :as adapter])
+  (:gen-class))
+
+;; --- 工具函数(与上一节相同) ---
+(defn response [body] {:status 200 :headers {} :body body})
+(defn not-found [body] {:status 404 :headers {} :body body})
+(defn see-other [uri] {:status 303 :headers {"Location" uri} :body ""})
+(defn content-type [resp type] (assoc-in resp [:headers "Content-Type"] type))
+
+;; --- 处理器 ---
+(defn generic-handler [request]
+  (case (:uri request)
+    "/"             (see-other "/echo")
+    "/echo"         (-> (response (format "%s %s\n"
+                                           (name (:request-method request))
+                                           (:uri request)))
+                         (content-type "text/plain;charset=UTF-8"))
+    "/health-check" (-> (response "Pong")
+                         (content-type "text/plain;charset=UTF-8"))
+    (not-found "Not Found.")))
+
+;; --- 中间件 ---
+(defn wrap-bare [handler]
+  (fn [request]
+    (handler request)))
+
+(defn wrap-logging [handler]
+  (fn [request]
+    (println "-->" (-> request :request-method name clojure.string/upper-case)
+             (:uri request))
+    (let [resp (handler request)]
+      (println "<--" (:status resp) (:uri request))
+      resp)))
+
+;; 组合中间件(洋葱式): 最外层先执行, 最后返回
+(def app
+  (-> generic-handler
+      (wrap-logging)
+      (wrap-bare)))
+
+(defn -main [& _]
+  (adapter/run-jetty app {:port 3000 :join? false}))
+#+END_SRC
+
+要点:
+- 定义: Middleware = (Handler → Handler).
+- 求值顺序演绎: ((m2 (m1 h)) req) → m1 包一层, m2 再包一层, 最终调用最外层返回的新处理器.
+- 请求顺流入, 响应逆流出, 每层都有机会改写请求/响应或短路.
+
+* 6. 路由本质: 以多方法实现多态分发(App04)
+
+动机: 基于 =:uri= 的 =case= 很快变得臃肿, 且难以区分请求方法;
+使用 Clojure 的多方法(defmulti/defmethod)构建开放可扩展的" 穷人版路由器" .
+
+设计:
+- 分发函数从请求取出 =:request-method= 与 =:uri=, 组装成 [:get "/echo"] 这样的分发值.
+- 为不同分发值实现对应处理分支, 并提供 :default 兜底.
+
+#+BEGIN_SRC clojure :tangle src/first_principles/app04_router.clj :noweb no :comments link :results output
+(ns first_principles.app04_router
+  (:require [ring.adapter.jetty :as adapter])
+  (:gen-class))
+
+;; 工具函数
+(defn response [body] {:status 200 :headers {} :body body})
+(defn not-found [body] {:status 404 :headers {} :body body})
+(defn see-other [uri] {:status 303 :headers {"Location" uri} :body ""})
+(defn content-type [resp type] (assoc-in resp [:headers "Content-Type"] type))
+
+;; 路由分发: 多方法
+(defmulti generic-handler
+  (fn [{:keys [request-method uri]}]
+    [request-method uri]))
+
+(defmethod generic-handler :default [_]
+  (not-found "Not Found."))
+
+(defmethod generic-handler [:get "/"] [_]
+  (see-other "/echo"))
+
+(defmethod generic-handler [:get "/health-check"] [_]
+  (-> (response "Pong")
+      (content-type "text/plain;charset=UTF-8")))
+
+(defn- echo [request]
+  (-> (response (format "%s: %s\n"
+                        (name (:request-method request))
+                        (:uri request)))
+      (content-type "text/plain;charset=UTF-8")))
+
+(defmethod generic-handler [:get "/echo"] [req] (echo req))
+(defmethod generic-handler [:post "/echo"] [req] (echo req))
+(defmethod generic-handler [:put "/echo"] [req] (echo req))
+(defmethod generic-handler [:delete "/echo"] [req] (echo req))
+
+(defn -main [& _]
+  (adapter/run-jetty generic-handler {:port 3000 :join? false}))
+#+END_SRC
+
+要点:
+- 多方法让"根据任意特征分发" 变得自然(不仅限 URI/方法, 也可含 Header, Query, 格式等).
+- 与路由库(Compojure, Reitit)思路对齐: 本质都是" 检查请求→选择分支" .
+
+* 7. 进一步学习与下一步
+
+- 起步推荐组合: Ring + Jetty + Compojure + Hiccup + next-jdbc(再按需加 HTMX).
+- 生态:
+  - 路由: Compojure, Reitit
+  - HTML: Hiccup
+  - DB: next-jdbc
+  - 前端渐进增强: HTMX
+- 集成化栈(可探索): kit-clj, biffweb, edge.
+
+实践建议:
+- 在 App04 的基础上, 尝试接入 Compojure 或 Reitit, 对比多方法风格与库风格;
+- 新建中间件:
+  - 统一异常捕获 → 500 页面与结构化日志
+  - 基于 Cookie 的会话演示
+  - 参数解析与简单验证
+
+* 8. 使用指引: Tangle 与运行
+
+- 全量 tangle: 在本 org 中 =C-c C-v t=, 生成 =deps.edn= 与 =src/= 下的四个示例命名空间.
+- 逐个运行:
+  - App01: =clj -M -m first_principles.app01_minimal=
+  - App02: =clj -M -m first_principles.app02_helpers=
+  - App03: =clj -M -m first_principles.app03_middleware=
+  - App04: =clj -M -m first_principles.app04_router=
+- 访问: =http://localhost:3000/=, =/echo=, =/health-check=
+
+讲师提示卡:
+- 每切换一章, 重启进程, 演示" 最小可运行 → 语义化响应 → 中间件 → 多态路由" 的演进脉络.
+- 让学员改造/扩展一两个分支(如新增 =/time= 或 =/hello=), 即时反馈感受开发体验.
